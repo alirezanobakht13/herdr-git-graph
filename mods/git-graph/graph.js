@@ -8,6 +8,7 @@ import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, withUncommitted, labelsOf, hitLabel,
   menuFor, menuHeight, fileArgs, joinFiles, diffArgs, diffRows } from "./git.js";
 import { matchCommits, stepMatch, matchOrdinal, resolveCursor, moveIndex, halfPageStep } from "./nav.js";
+import { diffTab, baseKey, baseOf, withBase } from "./diff.js";
 import { perform, openDialog, showChanges } from "./act.js";
 import { icon } from "./menu.js";
 import { available, check, openUpdate, newer } from "./update.js";
@@ -776,8 +777,42 @@ export class Graph {
     else if ((plain && !m.shift && k === "/") || (plain && e.key_char === "/") || (ctrl && k === "f")) this.openFind(cx, k === "/" || e.key_char === "/");
     else if (plain && !m.shift && k === "n" && this.matches.length > 0) this.jumpMatch(1, cx);
     else if (plain && m.shift && k === "n" && this.matches.length > 0) this.jumpMatch(-1, cx);
+    else if (plain && !m.shift && k === "o") this.openCursorDiff();
+    else if (plain && !m.shift && k === "m") this.toggleBase();
+    else if (plain && !m.shift && k === "c") this.compareWithBase();
     else return;
     cx.stop_propagation(); cx.notify();
+  }
+
+  // ---- Neovim diffs (diff.js): o opens the cursor row, m marks the diff base, c compares with it.
+  // (openDiff is the Commit Details strip's file diff; cursorCommit is null on the load-more row.)
+
+  openTab(tab) {
+    if (tab) runCommand("tab.new", { folder: tab.folder, name: tab.name, argv: tab.argv, focus: true });
+  }
+
+  openCursorDiff() {
+    const c = this.cursorCommit();
+    if (c) this.openTab(c.uncommitted ? diffTab("uncommitted", { root: this.root }) : diffTab("commit", { root: this.root, hash: c.hash }));
+  }
+
+  // The uncommitted row is never a base; m on the base clears it.
+  toggleBase() {
+    const c = this.cursorCommit();
+    if (!c || c.uncommitted || !this.root) return;
+    const hash = c.hash === this.base ? null : c.hash;
+    setShared("git-graph.bases", withBase(shared("git-graph.bases"), baseKey(this.on, this.root), hash));
+    this.base = hash;
+  }
+
+  // The base is always the left side, whichever commit is newer.
+  compareWithBase() {
+    const c = this.cursorCommit();
+    if (!c) return;
+    if (!this.base) { notify({ title: "No diff base", body: "Mark a base with m first.", level: "info", timeout: 3000 }); return; }
+    if (c.hash === this.base) { notify({ title: "This is the diff base", body: "Choose another commit to compare with the base.", level: "info", timeout: 3000 }); return; }
+    this.openTab(c.uncommitted ? diffTab("compareWorktree", { root: this.root, base: this.base })
+      : diffTab("compare", { root: this.root, base: this.base, hash: c.hash }));
   }
 
   // A left press, then on release the list names the row: together, a click on a label.
@@ -814,8 +849,10 @@ export class Graph {
     const target = commit.uncommitted ? { kind: "uncommitted", commit: brief(commit), staged: this.files.some((f) => f.staged) }
       : hit && hit.part.kind !== "head" ? { kind: hit.part.kind, name: hit.part.name, commit: brief(commit) }
       : { kind: "commit", commit: brief(commit) };
-    const items = menuFor(target, this.ctx);
-    openOverlay({ mod: "git-graph", kind: "popup", at: "pointer", width: 268, height: menuHeight(items), props: { role: "menu", target, ctx: this.ctx } });
+    // The menu decides its diff items from the repository's diff base.
+    const ctx = { ...this.ctx, base: this.base };
+    const items = menuFor(target, ctx);
+    openOverlay({ mod: "git-graph", kind: "popup", at: "pointer", width: 268, height: menuHeight(items), props: { role: "menu", target, ctx } });
   }
 
   pick(commit, idx, cx) {
@@ -920,13 +957,17 @@ export class Graph {
     // Merge commits are muted, as Git Graph does by default.
     const fg = commit.uncommitted ? t.muted : commit.parents.length > 1 ? t.dim : t.foreground;
     const isCursor = this.cursor === commit.hash, isMatch = !isCursor && this.matchSet.has(i);
+    const isBase = !commit.uncommitted && commit.hash === this.base;
     return h_flex().id(`c-${commit.hash}`).w_full().h(this.rowH()).flex_none().pr(10).gap(LABEL.GAP).items_center().overflow_hidden()
       .when(commit.head, (e) => e.bg(color + "14")).when(isMatch, (e) => e.bg(t.accent + "22")).when(isCursor, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .child(this.graphCell(row, commit, colors, t, width))
       // Labels and description clip together, so many labels never push the fixed columns out.
       .child(h_flex().flex_1().min_w(0).h_full().gap(LABEL.GAP).items_center().overflow_hidden()
         .children(this.labels.get(commit.hash).map((l) => this.label(l, color, t, mono)))
-        .child(div().flex_1().min_w(0).truncate().text_color(fg).when(commit.head, (e) => e.font_semibold()).child(commit.subject)))
+        .child(div().flex_1().min_w(0).truncate().text_color(fg).when(commit.head, (e) => e.font_semibold()).child(commit.subject))
+        // The diff base's badge goes after the subject: labels keep the x positions hitLabel expects.
+        .when(isBase, (e) => e.child(div().flex_none().h(16).px(5).rounded(4).border_1().border_color(t.accent).flex().items_center()
+          .font_family(mono).text_size(LABEL.FONT).text_color(t.accent).child("base"))))
       .child(div().w(this.cols.date).flex_none().text_right().truncate().text_color(t.dim).child(commit.uncommitted ? "*" : ago(commit.time)))
       .when(this.wide, (e) => e
         .child(div().w(this.cols.author).flex_none().truncate().text_color(t.muted).child(commit.uncommitted ? "*" : commit.author))
@@ -1227,6 +1268,8 @@ export class Graph {
     if (!this.drag && seen !== this.seenCols) { this.seenCols = seen; this.cols = withDefaults(savedCols); }
     const savedDetail = Number(shared("git-graph.details")) || 0;
     if (!this.drag && savedDetail !== this.seenDetail) { this.seenDetail = savedDetail; this.detail = savedDetail; }
+    // The shown repository's diff base (diff.js), set from the keys or the menu.
+    this.base = this.root ? baseOf(shared("git-graph.bases"), baseKey(this.on, this.root)) : null;
     const fetched = shared("git-graph.fetched");
     if (fetched?.at !== this.seenFetched) { this.seenFetched = fetched?.at; if (fetched?.root) this.fetchErrors.delete(fetched.root); }
     // After an action (here, or from a Manygit row's menu) the graph or the list reads again.

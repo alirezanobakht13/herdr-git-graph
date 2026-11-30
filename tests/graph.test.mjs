@@ -134,6 +134,50 @@ assert.ok(labelsIn(G.menuFor({ kind: "tag", name: "v1", commit: tip }, { ...ctx,
 const copyMessage = items.find((i) => i.action?.type === "copyMessage");
 assert.equal(copyMessage.label, "Copy full commit message");
 assert.equal(copyMessage.action.hash, commits.find((c) => c.subject === "two").hash);
+// Neovim diff tabs and the diff base: the first section of commit and uncommitted menus.
+{
+  const two = commits.find((c) => c.subject === "two"), f1 = commits.find((c) => c.subject === "f1");
+  const first = (items) => { const end = items.findIndex((i) => i.separator); return end < 0 ? items : items.slice(0, end); };
+  const act = (items, label) => items.find((i) => i.label === label)?.action;
+  const tidy = (items) => !items[0].separator && !items.at(-1).separator && items.every((it, i) => !(it.separator && items[i + 1]?.separator));
+  const based = { ...ctx, base: two.hash };
+  // No base: open and mark only.
+  let m = G.menuFor({ kind: "commit", commit: two }, ctx);
+  assert.deepEqual(labelsIn(first(m)), ["Open changes in Neovim", "Mark as diff base"]);
+  assert.deepEqual(act(m, "Open changes in Neovim"),
+    { type: "diffTab", tab: { folder: repo, name: `diff ${two.hash.slice(0, 8)}`, argv: ["nvim", "-c", `DiffviewOpen ${two.hash}^!`] } });
+  assert.deepEqual(act(m, "Mark as diff base"), { type: "setBase", hash: two.hash });
+  assert.ok(tidy(m), "commit menu without a base");
+  // A base on another commit: both compares, base on the left.
+  m = G.menuFor({ kind: "commit", commit: f1 }, based);
+  assert.deepEqual(labelsIn(first(m)), ["Open changes in Neovim", "Compare with base in Neovim", "Compare with base since fork in Neovim", "Mark as diff base"]);
+  assert.equal(act(m, "Compare with base in Neovim").tab.argv[2], `DiffviewOpen ${two.hash}..${f1.hash}`);
+  assert.equal(act(m, "Compare with base since fork in Neovim").tab.argv[2], `DiffviewOpen ${two.hash}...${f1.hash}`);
+  assert.equal(act(m, "Compare with base in Neovim").tab.name, `diff ${two.hash.slice(0, 8)}..${f1.hash.slice(0, 8)}`);
+  assert.deepEqual(act(m, "Mark as diff base"), { type: "setBase", hash: f1.hash }, "marking another commit moves the base");
+  assert.ok(tidy(m), "commit menu with a base");
+  // The base row itself: clear, and nothing to compare with.
+  m = G.menuFor({ kind: "commit", commit: two }, based);
+  assert.deepEqual(labelsIn(first(m)), ["Open changes in Neovim", "Clear diff base"]);
+  assert.deepEqual(act(m, "Clear diff base"), { type: "setBase", hash: null });
+  assert.ok(tidy(m), "the base row's menu");
+  // The uncommitted row: open, and compare with the working tree once a base exists; never a base itself.
+  const u = { kind: "uncommitted", commit: withU[0], staged: false };
+  m = G.menuFor(u, ctx);
+  assert.deepEqual(labelsIn(first(m)), ["Open changes in Neovim"]);
+  assert.deepEqual(act(m, "Open changes in Neovim").tab, { folder: repo, name: "diff uncommitted", argv: ["nvim", "-c", "DiffviewOpen"] });
+  assert.ok(tidy(m), "uncommitted menu without a base");
+  m = G.menuFor(u, based);
+  assert.deepEqual(labelsIn(first(m)), ["Open changes in Neovim", "Compare with base in Neovim"]);
+  assert.equal(act(m, "Compare with base in Neovim").tab.argv[2], `DiffviewOpen ${two.hash}`);
+  assert.ok(labelsIn(m).every((l) => !l.includes("diff base")), "the uncommitted row is never a base");
+  assert.ok(tidy(m), "uncommitted menu with a base");
+  // Label menus are unchanged by a base.
+  for (const t of [{ kind: "branch", name: "fix", commit: tip }, { kind: "remote", name: "origin/fix", commit: tip }, { kind: "tag", name: "v1", commit: tip }]) {
+    assert.deepEqual(labelsIn(G.menuFor(t, based)), labelsIn(G.menuFor(t, ctx)), `${t.kind} menu`);
+    assert.ok(labelsIn(G.menuFor(t, based)).every((l) => !/Neovim|diff base/.test(l)), `${t.kind} menu has no diff items`);
+  }
+}
 const execGit = async (cmd, args, opts) => { assert.equal(cmd, "git"); return git(opts.cwd, args); };
 sh(repo, "commit", "--allow-empty", "-m", "message subject", "-m", "first line\n\nsecond line");
 const messageHash = sh(repo, "rev-parse", "HEAD").trim();
@@ -246,7 +290,7 @@ sh(repo, "stash", "pop", "-q");
 ok(run({ type: "resetUncommitted" }, { mode: "hard" }));
 assert.equal(git(repo, ["status", "--porcelain"]).stdout, "?? new.txt\n", "hard reset keeps untracked files");
 // Commit: staging everything (untracked too), or only what's staged.
-assert.deepEqual(labelsIn(G.menuFor({ kind: "uncommitted" }, ctxOf())), ["Commit…", "Stash uncommitted changes…", "Reset uncommitted changes…", "Show in Changes panel"]);
+assert.deepEqual(labelsIn(G.menuFor({ kind: "uncommitted" }, ctxOf())), ["Open changes in Neovim", "Commit…", "Stash uncommitted changes…", "Reset uncommitted changes…", "Show in Changes panel"]);
 assert.match(G.validate({ type: "commit" }, { message: "  ", all: true }, ctxOf()), /empty/);
 assert.throws(() => G.commandsFor({ type: "commit" }, { message: "" }), /Empty commit message/);
 writeFileSync(join(repo, "three.txt"), "committed"); writeFileSync(join(repo, "new.txt"), "new");
@@ -255,7 +299,7 @@ assert.equal(git(repo, ["log", "-1", "--format=%s"]).stdout.trim(), "--amend: a 
 assert.equal(git(repo, ["status", "--porcelain"]).stdout, "", "everything, untracked included, committed");
 writeFileSync(join(repo, "a.txt"), "a"); writeFileSync(join(repo, "b.txt"), "b"); sh(repo, "add", "a.txt");
 assert.deepEqual(G.parseStatus(git(repo, [...G.READ, ...G.STATUS]).stdout).map((f) => [f.path, f.staged]), [["a.txt", true], ["b.txt", false]]);
-assert.equal(G.initialValues(G.menuFor({ kind: "uncommitted", staged: true }, ctxOf())[0].action, ctxOf()).all, false, "something staged: commit just that by default");
+assert.equal(G.initialValues(G.menuFor({ kind: "uncommitted", staged: true }, ctxOf()).find((i) => i.action?.type === "commit").action, ctxOf()).all, false, "something staged: commit just that by default");
 assert.equal(G.initialValues({ type: "commit", staged: false }, ctxOf()).all, true, "nothing staged: stage everything by default");
 ok(run({ type: "commit" }, { message: "only staged", all: false }));
 assert.equal(git(repo, ["show", "--name-only", "--format=", "HEAD"]).stdout, "a.txt\n", "without staging, only the index");

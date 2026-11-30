@@ -2,6 +2,8 @@
 // history, the labels on each row and where they sit, and the actions behind
 // the menus. Commands are argv arrays, never a shell line.
 
+import { diffTab } from "./diff.js";
+
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor
 // cookie), so the folder watch never wakes for the panel's own reads.
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -133,15 +135,21 @@ const shortHash = (hash) => hash.slice(0, 8);
 const currentName = (ctx) => ctx.current ?? "HEAD";
 const section = (...items) => items.filter(Boolean);
 const item = (label, icon, action) => ({ label, icon, action });
+// A Neovim diff tab (diff.js); none when a hash it needs isn't an object id.
+const diffItem = (label, icon, tab) => tab && item(label, icon, { type: "diffTab", tab });
 
 // The right-click menu for a commit, a label part or the uncommitted row:
-// Git Graph's menus, minus what needs VS Code. Sections are separated.
+// Git Graph's menus, minus what needs VS Code. Sections are separated. Commit
+// and uncommitted menus start with Neovim diffs, their most used read-only items;
+// ctx.base is the repository's diff base, if one is marked.
 export function menuFor(target, ctx) {
   if (target.kind === "repo") return repoMenu(target, ctx);
-  const cur = currentName(ctx), c = target.commit;
+  const cur = currentName(ctx), c = target.commit, root = ctx.root, base = ctx.base ?? null;
   let sections;
   if (target.kind === "uncommitted") {
     sections = [
+      section(diffItem("Open changes in Neovim", "diff", diffTab("uncommitted", { root })),
+        base && diffItem("Compare with base in Neovim", "compare", diffTab("compareWorktree", { root, base }))),
       section(item("Commit…", "commit", { type: "commit", staged: Boolean(target.staged) })),
       section(item("Stash uncommitted changes…", "stash", { type: "stash" })),
       section(item("Reset uncommitted changes…", "reset", { type: "resetUncommitted" })),
@@ -178,7 +186,12 @@ export function menuFor(target, ctx) {
     ];
   } else {
     const hash = c.hash, short = shortHash(hash), here = hash === ctx.head, merge = c.parents.length > 1;
+    const isBase = base === hash, compare = base && !isBase;
     sections = [
+      section(diffItem("Open changes in Neovim", "diff", diffTab("commit", { root, hash })),
+        compare && diffItem("Compare with base in Neovim", "compare", diffTab("compare", { root, base, hash })),
+        compare && diffItem("Compare with base since fork in Neovim", "compare", diffTab("compareFork", { root, base, hash })),
+        item(isBase ? "Clear diff base" : "Mark as diff base", "bookmark", { type: "setBase", hash: isBase ? null : hash })),
       section(item("Add tag…", "tag", { type: "addTag", hash, short }),
         item("Create branch…", "plus", { type: "createBranch", hash, short })),
       section(!here && item("Checkout…", "commit", { type: "checkoutCommit", hash, short }),

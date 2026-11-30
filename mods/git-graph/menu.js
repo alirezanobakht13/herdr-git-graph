@@ -2,8 +2,9 @@
 // { role: "menu", target, ctx }. Styled like Herdr's own menu.
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, notify, theme, run, exec } from "herdr";
+import { props, closeOverlay, notify, theme, run, exec, shared, setShared } from "herdr";
 import { menuFor } from "./git.js";
+import { baseKey, withBase } from "./diff.js";
 import { readCommitMessage } from "./copy-message.js";
 import { perform, openDialog, showChanges } from "./act.js";
 
@@ -27,6 +28,14 @@ export class Menu {
       // As Herdr's + menu: a tab in the selected space, here in the repository.
       closeOverlay(overlay);
       run("tab.new", { folder: a.folder, ...(a.argv ? { name: a.name, argv: a.argv } : {}) });
+    } else if (a.type === "diffTab") {
+      // A Neovim diff (diff.js) in a new tab of the selected space, in the repository.
+      closeOverlay(overlay);
+      run("tab.new", { folder: a.tab.folder, name: a.tab.name, argv: a.tab.argv, focus: true });
+    } else if (a.type === "setBase") {
+      // The repository's diff base; every graph copy draws its badge from this map.
+      setShared("git-graph.bases", withBase(shared("git-graph.bases"), baseKey(ctx.on, ctx.root), a.hash));
+      closeOverlay(overlay);
     } else if (a.type === "openUrl") {
       closeOverlay(overlay);
       cx.open_url(a.url);
