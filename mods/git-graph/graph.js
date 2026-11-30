@@ -2,11 +2,12 @@
 // commit) for the focused pane's repository, or `props.folder` when opened as
 // a pane. Labels take double-clicks (checkout) and right-clicks (menus).
 import { div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, layout, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates } from "herdr";
+import { v_flex, h_flex, Input, InputState, Scrollbar, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
+import { checking, spaces, panes, focused, keys, layout, nextCommand, run as runCommand, exec, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates } from "herdr";
 import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, withUncommitted, labelsOf, hitLabel,
   menuFor, menuHeight, fileArgs, joinFiles, diffArgs, diffRows } from "./git.js";
+import { matchCommits, stepMatch, matchOrdinal, resolveCursor, moveIndex, halfPageStep } from "./nav.js";
 import { perform, openDialog, showChanges } from "./act.js";
 import { icon } from "./menu.js";
 import { available, check, openUpdate, newer } from "./update.js";
@@ -26,12 +27,18 @@ function paneFrame(node) {
   return null;
 }
 
-function location(folder) {
-  if (folder) return { cwd: folder, on: null };
-  const space = spaces().find((s) => s.active), f = focused();
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+const FIND_H = 34, DETAIL_DEBOUNCE_MS = 120, FOCUS_WINDOW_MS = 5000;
+const LEAVE_ACTION = "git_graph_leave", KEY_CONTEXT = "GitGraphPanel";
+
+// Binds the person's global `pane.go:left` chords inside this panel's key
+// context so they reach the panel before Herdr's global binding when the panel
+// took keyboard focus itself (e.g. ctrl-shift-g or a click).
+function bindLeaveKeys(cx) {
+  const chords = keys().filter((b) => b.section === "global" && b.action === "pane.go:left").map((b) => b.keys);
+  const id = `git-graph-leave:${chords.join("|")}`;
+  if (!chords.length || globalThis.__gitGraphLeaveKeys === id) return;
+  globalThis.__gitGraphLeaveKeys = id;
+  cx.bind_keys(chords.map((keystroke) => ({ keystroke, action: LEAVE_ACTION, context: KEY_CONTEXT })));
 }
 
 const PAGE = 300, ROW = 24, LANE = 12, PAD = 6, DIFF_ROW = 20;
@@ -90,7 +97,7 @@ const folderState = () => ({
   workspace: null, statuses: new Map(), opened: null, skipped: false,
   base: [], commits: [], rows: [], lanes: 1, labels: new Map(), index: new Map(), hasMore: false, limit: PAGE, files: [], ctx: null,
   head: null, current: null, branches: [], remoteNames: [], signature: null, scope: null, moreAsked: null,
-  selected: null, details: null, diff: null,
+  cursor: null, cursorIndex: 0, detailsOpen: false, detailsHash: null, details: null, diff: null,
 });
 
 // Everything the table shows for a folder, in one round of git calls: each
@@ -157,7 +164,42 @@ export class Graph {
     // Herdr's agents per machine, for a row's "New … tab" (as its + menu lists them).
     this.agents = new Map();
     this.handle = cx.focus_handle();
+    this.scroll = VirtualListScrollHandle.new();
+    this.lastLocation = new Map();
+    this.detailTimer = null;
+    this.lastFocusRequest = 0; this.focusPending = false; this.selfFocused = false; this.lastLeave = 0; this.returnPane = null;
+    this.findInput = InputState.new({ placeholder: "Find commit, hash, branch, tag…" });
+    this.findOpen = false; this.findFocused = false; this.query = ""; this.matches = []; this.matchSet = new Set(); this.slashPending = null;
+    this.findInput.on("change", (_e, cx) => {
+      if (this.slashPending !== null && this.findInput.value() === "/") {
+        const restore = this.slashPending;
+        this.slashPending = null;
+        this.findInput.set_value(restore);
+        if (restore) this.findInput.set_selected_range({ start: 0, end: restore.length });
+        return;
+      }
+      this.slashPending = null;
+      this.query = this.findInput.value();
+      this.recomputeMatches();
+      if (this.matches.length > 0) {
+        const idx = stepMatch(this.matches, this.cursorIndex, 0);
+        if (idx >= 0) this.setCursor(idx, cx, { scroll: "center", follow: true });
+      }
+      cx.notify();
+    });
+    this.findInput.on("submit", (_e, cx) => { this.handle.focus(); cx.notify(); });
+    this.findInput.on("focus", (_e, cx) => { this.findFocused = true; cx.notify(); });
+    this.findInput.on("blur", (_e, cx) => { this.findFocused = false; cx.notify(); });
     this.reset();
+    if (checking()) return;
+    try { bindLeaveKeys(cx); } catch (err) { console.log(`git-graph: binding leave keys failed: ${err}`); }
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "focus") { this.selfFocused = false; this.returnPane = null; this.handle.focus(); cx.notify(); }
+        else if (command === "left") { this.leave(); cx.notify(); }
+      }
+    });
     this.refresh(cx);
     cx.timer.after(1500, (cx) => this.warm(cx));
     // Remote spaces can't be watched: poll them gently. New folders get read ahead.
@@ -166,11 +208,40 @@ export class Graph {
     check();
   }
 
-  key() { return JSON.stringify(location(this.folder)); }
+  close() {
+    this.cancelDetailTimer();
+    try { this.scroll.release(); } catch {}
+    try { this.handle.release(); } catch {}
+  }
+
+  // Retains the last focused terminal's `{ cwd, on }` per space so stepping
+  // into the Graph panel (or a preview pane) stays locked to that repository.
+  currentLocation() {
+    if (this.folder) return { cwd: this.folder, on: null };
+    const space = spaces().find((s) => s.active), f = focused();
+    const spaceKey = f?.space ?? space?.id ?? "";
+    if (f?.pane) {
+      const pane = panes().find((p) => p.pane === f.pane);
+      if (pane?.terminal && pane.cwd) {
+        const paneSpace = spaces().find((s) => s.tabs.some((t) => t.id === pane.tab)) ?? space;
+        this.lastLocation.set(spaceKey, { cwd: pane.cwd, on: paneSpace?.machine ?? null });
+      }
+    } else if (f && f.pane === null && f.terminal && f.cwd) {
+      const on = f.terminal.includes("/") ? f.terminal.split("/")[0] : null;
+      this.lastLocation.set(spaceKey, { cwd: f.cwd, on });
+    }
+    const last = this.lastLocation.get(spaceKey);
+    if (last) return last;
+    return { cwd: space?.folder ?? null, on: space?.machine ?? null };
+  }
+
+  key() { return JSON.stringify(this.currentLocation()); }
 
   reset() {
+    this.cancelDetailTimer();
     Object.assign(this, folderState());
     this.watchToken++; this.watching = null; this.picking = false;
+    this.matches = []; this.matchSet = new Set();
   }
 
   // Leaving a folder keeps it as it was; coming back shows that at once, while refresh reads it again.
@@ -184,6 +255,7 @@ export class Graph {
       Object.assign(this, kept);
       // A folder read ahead has its history but no table yet.
       if (this.root && !this.commits.length) this.build();
+      else this.recomputeMatches();
     }
   }
 
@@ -218,7 +290,7 @@ export class Graph {
   // load for the old one finds itself stale and drops its result.
   // timer: the 15 s re-read, which doesn't search a folder again that held no repositories.
   refresh(cx, full = true, timer = false) {
-    const { cwd, on } = location(this.folder), context = this.key();
+    const { cwd, on } = this.currentLocation(), context = this.key();
     if (context !== this.context) { this.enter(context); full = true; }
     if (!cwd) { this.state = "nofolder"; return; }
     // A repository opened from the Manygit list loads in place of the folder.
@@ -252,7 +324,10 @@ export class Graph {
           this.files = files;
         }
         this.build();
-        if (this.selected === UNCOMMITTED && this.details) this.loadDetails(this.commits[0], cx);
+        if (this.detailsOpen) {
+          const c = this.cursorCommit();
+          if (c && (this.cursor === UNCOMMITTED || this.detailsHash !== c.hash)) this.syncDetailsFor(c, cx, false);
+        }
       } catch (e) {
         if (!stale()) { this.state = "error"; this.error = String(e?.message ?? e); }
       } finally {
@@ -378,7 +453,16 @@ export class Graph {
     this.index = new Map(commits.map((c, i) => [c.hash, i]));
     this.ctx = { root: this.root, on: this.on, current: this.current, head: this.head, branches: this.branches, remotes: this.remoteNames };
     this.state = commits.length ? "ready" : "empty"; this.error = null;
-    if (this.selected && !this.index.has(this.selected)) { this.selected = null; this.details = null; this.diff = null; }
+    const resolved = resolveCursor(commits, this.hasMore, this.cursor, this.cursorIndex);
+    const changed = resolved.key !== this.cursor;
+    this.cursor = resolved.key;
+    this.cursorIndex = resolved.index;
+    if (!this.cursor || this.cursor === "more") {
+      this.detailsOpen = false; this.details = null; this.detailsHash = null; this.diff = null;
+    } else if (changed && this.detailsOpen) {
+      this.details = null; this.detailsHash = null; this.diff = null;
+    }
+    this.recomputeMatches();
   }
 
   // Ref moves reload the history; other edits only the uncommitted row, at most every 1.5 s.
@@ -414,7 +498,10 @@ export class Graph {
     });
   }
 
-  loadMore(cx) { this.limit += PAGE; this.refresh(cx); cx.notify(); }
+  loadMore(cx) {
+    if (this.cursor === "more") { this.cursor = null; this.cursorIndex = this.commits.length; }
+    this.limit += PAGE; this.refresh(cx); cx.notify();
+  }
   setScope(all, cx) { if (this.all !== all) { this.all = all; this.limit = PAGE; this.refresh(cx); } cx.notify(); }
   setRemotes(cx) { this.remotes = !this.remotes; this.refresh(cx); cx.notify(); }
 
@@ -466,8 +553,9 @@ export class Graph {
   saveColumns() { this.seenCols = JSON.stringify(this.cols); setShared("git-graph.columns", this.cols); }
 
   // The details strip's height (it holds the diff too): a dragged height, else what the list leaves.
+  chromeHeight() { return CHROME_H + (this.findOpen ? FIND_H : 0); }
   clampDetail(h) {
-    const room = Math.max(DETAIL_MIN, (this.height ?? 900) - CHROME_H - DETAIL_ROWS * this.rowH());
+    const room = Math.max(DETAIL_MIN, (this.height ?? 900) - this.chromeHeight() - DETAIL_ROWS * this.rowH());
     return Math.round(Math.max(DETAIL_MIN, Math.min(room, h)));
   }
   detailHeight() {
@@ -475,7 +563,11 @@ export class Graph {
     // The room the history leaves: a short history hands it all to the strip, a long one keeps 320
     // and a short pane gets whatever fits rather than clipping the list.
     const rows = (this.commits.length + (this.hasMore ? 1 : 0)) * this.rowH();
-    return this.clampDetail(Math.max(DETAIL_DEFAULT, (this.height ?? 900) - CHROME_H - rows));
+    return this.clampDetail(Math.max(DETAIL_DEFAULT, (this.height ?? 900) - this.chromeHeight() - rows));
+  }
+  listHeight() {
+    const detail = this.detailsOpen && this.cursorCommit() ? this.detailHeight() : 0;
+    return Math.max(0, (this.height ?? 600) - this.chromeHeight() - detail);
   }
   startDetailDrag(e, cx) {
     cx.stop_propagation();
@@ -501,18 +593,206 @@ export class Graph {
   // What the lines' coordinates are multiplied by: nothing where Herdr zooms them itself.
   pathScale() { return listsZoom() ? 1 : this.unit(); }
 
+  // ---- keyboard focus, cursor, details & find
+
+  focusFromClick() {
+    if (!this.handle.is_focused() && !this.findFocused) {
+      this.selfFocused = true;
+      this.returnPane = focused()?.pane ?? null;
+    }
+    this.handle.focus();
+  }
+
+  leave() {
+    const now = Date.now();
+    if (now - this.lastLeave < 200) return;
+    this.lastLeave = now;
+    if (!this.folder && this.selfFocused) this.returnFocus();
+    else runCommand("pane.go", { direction: "left" });
+  }
+
+  returnFocus() {
+    this.selfFocused = false;
+    const tab = spaces().find((s) => s.active)?.tabs.find((t) => t.active)?.id;
+    const inTab = (pane) => Boolean(pane && panes().some((p) => p.pane === pane && p.tab === tab));
+    const pane = inTab(this.returnPane) ? this.returnPane : inTab(focused()?.pane) ? focused()?.pane : null;
+    if (pane) runCommand("pane.focus", { pane });
+    else runCommand("pane.go", { direction: "left" });
+  }
+
+  totalRows() { return this.commits.length + (this.hasMore ? 1 : 0); }
+
+  cursorCommit() {
+    if (!this.cursor || this.cursor === "more") return null;
+    return this.commits[this.index.get(this.cursor)] ?? null;
+  }
+
+  cancelDetailTimer() {
+    if (!this.detailTimer) return;
+    try { this.detailTimer.cancel(); } catch {}
+    this.detailTimer = null;
+  }
+
+  closeDetails() {
+    this.cancelDetailTimer();
+    this.detailsOpen = false; this.details = null; this.detailsHash = null; this.diff = null;
+  }
+
+  setCursor(index, cx, { scroll = "top", follow = true } = {}) {
+    const total = this.totalRows();
+    if (total <= 0) { this.cursor = null; this.cursorIndex = -1; return; }
+    const clamped = Math.max(0, Math.min(total - 1, index));
+    const key = clamped < this.commits.length ? this.commits[clamped].hash : "more";
+    const changed = key !== this.cursor;
+    this.cursor = key; this.cursorIndex = clamped;
+    if (scroll) this.scroll.scroll_to_item(clamped, scroll);
+    if (changed && follow && this.detailsOpen) {
+      this.diff = null;
+      if (key === "more") this.cancelDetailTimer();
+      else this.syncDetailsFor(this.commits[clamped], cx, true);
+    }
+  }
+
+  moveCursor(delta, cx) {
+    const next = moveIndex(this.totalRows(), this.cursorIndex, delta);
+    if (next >= 0) this.setCursor(next, cx, { scroll: "top", follow: true });
+  }
+
+  jumpToHead(cx) {
+    const idx = this.commits.findIndex((c) => c.head);
+    if (idx >= 0) this.setCursor(idx, cx, { scroll: "center", follow: true });
+  }
+
+  toggleDetails(cx) {
+    if (this.cursor === "more") { this.loadMore(cx); return; }
+    const commit = this.cursorCommit();
+    if (!commit) return;
+    if (this.detailsOpen) { this.closeDetails(); return; }
+    this.detailsOpen = true; this.diff = null;
+    this.syncDetailsFor(commit, cx, false);
+  }
+
+  syncDetailsFor(commit, cx, debounce = false) {
+    this.cancelDetailTimer();
+    if (!commit) { this.details = null; this.detailsHash = null; return; }
+    const key = `${this.on}\0${this.root}\0${commit.hash}`, known = !commit.uncommitted && this.commitDetails.get(key);
+    if (known) { this.details = known; this.detailsHash = commit.hash; return; }
+    if (this.detailsHash === commit.hash && this.details) return;
+    this.details = null; this.detailsHash = null;
+    if (debounce) {
+      const hash = commit.hash;
+      this.detailTimer = cx.timer.after(DETAIL_DEBOUNCE_MS, (timerCx) => {
+        this.detailTimer = null;
+        if (!this.detailsOpen || this.cursor !== hash) return;
+        const c = this.commits[this.index.get(hash)];
+        if (c) this.loadDetails(c, timerCx);
+      });
+    } else {
+      this.loadDetails(commit, cx);
+    }
+  }
+
+  recomputeMatches() {
+    this.matches = matchCommits(this.commits, this.labels, this.query);
+    this.matchSet = new Set(this.matches);
+  }
+
+  openFind(cx, viaSlash = false) {
+    if (this.state !== "ready") return;
+    if (!this.handle.is_focused() && !this.findFocused) {
+      this.selfFocused = true;
+      this.returnPane = focused()?.pane ?? null;
+    }
+    const wasOpen = this.findOpen, val = this.findInput.value();
+    this.findOpen = true;
+    this.slashPending = viaSlash ? val : null;
+    if (viaSlash) cx.timer.after(50, () => { this.slashPending = null; });
+    const focusInput = () => {
+      if (!this.findOpen) return;
+      const cur = this.findInput.value();
+      if (cur) this.findInput.set_selected_range({ start: 0, end: cur.length });
+      this.findInput.focus();
+    };
+    if (wasOpen) focusInput();
+    cx.timer.after(0, focusInput);
+  }
+
+  clearFind(close = true) {
+    this.query = ""; this.matches = []; this.matchSet = new Set(); this.slashPending = null;
+    if (this.findInput.value()) this.findInput.set_value("");
+    if (close) this.findOpen = false;
+  }
+
+  jumpMatch(step, cx) {
+    const idx = stepMatch(this.matches, this.cursorIndex, step);
+    if (idx >= 0) this.setCursor(idx, cx, { scroll: "center", follow: true });
+  }
+
+  onKey(e, cx) {
+    const k = e.key.toLowerCase(), m = e.modifiers;
+    if (m.alt || m.platform) return;
+    const ctrl = m.control && !m.shift && !m.alt && !m.platform;
+    const plain = !m.control && !m.alt && !m.platform;
+
+    if (this.findFocused) {
+      if (k === "escape") { this.clearFind(true); this.handle.focus(); }
+      else if (k === "down" || (ctrl && k === "n")) this.jumpMatch(1, cx);
+      else if (k === "up" || (ctrl && k === "p")) this.jumpMatch(-1, cx);
+      else return;
+      cx.stop_propagation(); cx.notify();
+      return;
+    }
+
+    if (k === "escape") {
+      if (this.picking) this.picking = false;
+      else if (this.diff) this.diff = null;
+      else if (this.detailsOpen) this.closeDetails();
+      else if (this.findOpen) this.clearFind(true);
+      else if (this.opened) this.back(cx);
+      else return;
+      cx.stop_propagation(); cx.notify();
+      return;
+    }
+
+    const ready = this.state === "ready";
+    if ((ready || this.state === "empty") && plain && !m.shift && k === "r") { this.refresh(cx); cx.stop_propagation(); cx.notify(); return; }
+    if ((ready || this.state === "empty") && plain && !m.shift && k === "f") {
+      if (this.remoteNames?.length > 0) this.fetch(cx);
+      cx.stop_propagation(); cx.notify();
+      return;
+    }
+    if (!ready) return;
+
+    if (k === "down" || (ctrl && k === "n") || (plain && !m.shift && k === "k")) this.moveCursor(1, cx);
+    else if (k === "up" || (ctrl && k === "p") || (plain && !m.shift && k === "i")) this.moveCursor(-1, cx);
+    else if (k === "pagedown" || (plain && m.shift && k === "k") || (plain && !m.shift && k === "d")) this.moveCursor(halfPageStep(this.listHeight(), this.rowH()), cx);
+    else if (k === "pageup" || (plain && m.shift && k === "i") || (plain && !m.shift && k === "u")) this.moveCursor(-halfPageStep(this.listHeight(), this.rowH()), cx);
+    else if (k === "home" || (plain && !m.shift && k === "g")) this.setCursor(0, cx, { scroll: "top", follow: true });
+    else if (k === "end" || (plain && m.shift && k === "g")) { if (this.commits.length > 0) this.setCursor(this.commits.length - 1, cx, { scroll: "top", follow: true }); }
+    else if (plain && !m.shift && k === "h") this.jumpToHead(cx);
+    else if (k === "enter" && plain && !m.shift) this.toggleDetails(cx);
+    else if (plain && !m.shift && k === "a") this.setScope(!this.all, cx);
+    else if (plain && m.shift && k === "r") this.setRemotes(cx);
+    else if ((plain && !m.shift && k === "/") || (plain && e.key_char === "/") || (ctrl && k === "f")) this.openFind(cx, k === "/" || e.key_char === "/");
+    else if (plain && !m.shift && k === "n" && this.matches.length > 0) this.jumpMatch(1, cx);
+    else if (plain && m.shift && k === "n" && this.matches.length > 0) this.jumpMatch(-1, cx);
+    else return;
+    cx.stop_propagation(); cx.notify();
+  }
+
   // A left press, then on release the list names the row: together, a click on a label.
   clicked(key, cx) {
     const press = this.press; this.press = null;
+    this.focusFromClick();
     if (key === "more") return this.loadMore(cx);
-    const commit = this.commits[this.index.get(key)];
+    const idx = this.index.get(key), commit = this.commits[idx];
     if (!commit) return;
     if (press?.count >= 2) {
       const hit = hitLabel(this.labels.get(key), press.x, this.graphWidth(), this.labelLimit());
       if (hit) this.checkout(hit.part, cx);
       return;
     }
-    this.pick(commit, cx);
+    this.pick(commit, idx, cx);
   }
 
   checkout(part, cx) {
@@ -538,18 +818,19 @@ export class Graph {
     openOverlay({ mod: "git-graph", kind: "popup", at: "pointer", width: 268, height: menuHeight(items), props: { role: "menu", target, ctx: this.ctx } });
   }
 
-  pick(commit, cx) {
-    if (this.selected === commit.hash) { this.selected = null; this.details = null; this.diff = null; cx.notify(); return; }
-    this.selected = commit.hash; this.details = null; this.diff = null;
-    this.loadDetails(commit, cx);
-    this.handle.focus();
+  pick(commit, idx, cx) {
+    const same = this.cursor === commit.hash;
+    this.cursor = commit.hash; this.cursorIndex = idx;
+    if (same && this.detailsOpen) { this.closeDetails(); cx.notify(); return; }
+    this.detailsOpen = true; this.diff = null;
+    this.syncDetailsFor(commit, cx, false);
     cx.notify();
   }
 
   loadDetails(commit, cx) {
     const hash = commit.hash, git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
     const key = `${this.on}\0${this.root}\0${hash}`, known = !commit.uncommitted && this.commitDetails.get(key);
-    if (known) { this.details = known; return; }
+    if (known) { this.details = known; this.detailsHash = hash; return; }
     cx.spawn(async (cx) => {
       try {
         let details;
@@ -566,8 +847,8 @@ export class Graph {
           details = { author, email, committer, committed: Number(committed), message: (message ?? "").trim(), files: files.slice(0, 500), more: Math.max(0, files.length - 500) };
           keep(this.commitDetails, key, details, DETAILS);
         }
-        if (this.selected === hash) this.details = details;
-      } catch (e) { if (this.selected === hash) this.details = { error: String(e?.message ?? e) }; }
+        if (this.detailsOpen && this.cursor === hash) { this.details = details; this.detailsHash = hash; }
+      } catch (e) { if (this.detailsOpen && this.cursor === hash) { this.details = { error: String(e?.message ?? e) }; this.detailsHash = hash; } }
       cx.notify();
     });
   }
@@ -588,7 +869,7 @@ export class Graph {
           rows = diffRows(r.stdout) ?? [{ kind: "", text: file.binary ? "Binary file changed" : "No text changes" }];
         }
       } catch (e) { rows = [{ kind: "", text: `Can't show this diff: ${e?.message ?? e}` }]; }
-      if (this.selected === hash && this.diff?.path === file.path) {
+      if (this.detailsOpen && this.cursor === hash && this.diff?.path === file.path) {
         this.diff = { path: file.path, rows, width: Math.max(300, ...rows.map((r) => r.text.length * 6.6 + 60)) };
       }
       cx.notify();
@@ -638,8 +919,9 @@ export class Graph {
     const commit = this.commits[i], row = this.rows[i], color = colors[row.lane % colors.length];
     // Merge commits are muted, as Git Graph does by default.
     const fg = commit.uncommitted ? t.muted : commit.parents.length > 1 ? t.dim : t.foreground;
+    const isCursor = this.cursor === commit.hash, isMatch = !isCursor && this.matchSet.has(i);
     return h_flex().id(`c-${commit.hash}`).w_full().h(this.rowH()).flex_none().pr(10).gap(LABEL.GAP).items_center().overflow_hidden()
-      .when(commit.head, (e) => e.bg(color + "14")).when(this.selected === commit.hash, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+      .when(commit.head, (e) => e.bg(color + "14")).when(isMatch, (e) => e.bg(t.accent + "22")).when(isCursor, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .child(this.graphCell(row, commit, colors, t, width))
       // Labels and description clip together, so many labels never push the fixed columns out.
       .child(h_flex().flex_1().min_w(0).h_full().gap(LABEL.GAP).items_center().overflow_hidden()
@@ -682,12 +964,16 @@ export class Graph {
       .when(Boolean(available()), (e) => e.child(h_flex().id("graph-update").tooltip("View graph update").accessibility_label("View graph update").h(24).px(7).gap(5).flex_none().items_center().rounded(6).text_size(11.5)
         .cursor_pointer().text_color(t.accent).hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(() => openUpdate()).child(div().size(6).rounded(3).bg(t.accent)).child("Update Graph")))
-      .when(ready && this.remoteNames?.length > 0, (e) => e.child(this.iconButton("graph-fetch", "fetch", "Fetch from remote", this.fetching ? "Fetching…" : null, false, (_e, cx) => this.fetch(cx), t)))
+      .when(this.state === "ready", (e) => e.child(this.iconButton("graph-find", "search", "Find commit, branch, or tag (/)", null, this.findOpen, (_e, cx) => {
+        if (this.findOpen) { this.clearFind(true); this.handle.focus(); } else this.openFind(cx, false);
+        cx.notify();
+      }, t)))
+      .when(ready && this.remoteNames?.length > 0, (e) => e.child(this.iconButton("graph-fetch", "fetch", "Fetch from remote (f)", this.fetching ? "Fetching…" : null, false, (_e, cx) => this.fetch(cx), t)))
       .when(this.state === "workspace", (e) => {
         const run = this.fetchAll?.root === ws.root ? this.fetchAll : null;
         return e.child(this.iconButton("graph-fetch-all", "fetch", "Fetch all repositories", run ? `Fetching ${run.done}/${run.total}…` : "Fetch all", Boolean(run), (_e, cx) => this.fetchEvery(cx), t));
       })
-      .when(this.state !== "nofolder", (e) => e.child(this.iconButton("graph-refresh", "refresh", "Refresh repository data", null, false, (_e, cx) => this.refresh(cx), t)))
+      .when(this.state !== "nofolder", (e) => e.child(this.iconButton("graph-refresh", "refresh", "Refresh repository data (r)", null, false, (_e, cx) => this.refresh(cx), t)))
       .when(settingsShown, (e) => e.child(this.iconButton("graph-settings", "settings", "Graph settings", null, false, () => this.openSettings(), t)));
   }
 
@@ -780,6 +1066,25 @@ export class Graph {
         .child("Remotes"));
   }
 
+  findBar(t) {
+    const total = this.matches.length, ord = matchOrdinal(this.matches, this.cursorIndex), suffix = this.hasMore ? "+" : "";
+    const counter = !this.query.trim() ? "" : total > 0 ? `${ord}/${total}${suffix}` : `0/0${suffix}`;
+    const navBtn = (id, label, tip, action) => div().id(id).h(22).px(5).flex().items_center().justify_center().rounded(5).text_size(11.5)
+      .text_color(total > 0 ? t.muted : t.dim).when(total > 0, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action))
+      .tooltip(tip).child(label);
+    return h_flex().h(FIND_H).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.raised)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(svg(icon("search")).size(12).flex_none().text_color(this.findFocused ? t.accent : t.dim))
+      .child(Input.new(this.findInput).flex_1().min_w(0).h(24).px(6).rounded(6).bg(t.background).border_1()
+        .border_color(this.findFocused ? t.accent : t.input).text_size(12).text_color(t.foreground))
+      .when(Boolean(counter), (e) => e.child(div().flex_none().text_size(11).text_color(total > 0 ? t.muted : t.ansi1).child(counter)))
+      .child(navBtn("graph-find-prev", "↑", "Previous match (Shift+N)", (_e, cx) => { this.jumpMatch(-1, cx); cx.notify(); }))
+      .child(navBtn("graph-find-next", "↓", "Next match (N)", (_e, cx) => { this.jumpMatch(1, cx); cx.notify(); }))
+      .child(div().id("graph-find-close").h(22).px(5).flex().items_center().justify_center().rounded(5).text_size(12).text_color(t.dim).cursor_pointer()
+        .tooltip("Close find (Esc)").hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { this.clearFind(true); this.handle.focus(); cx.notify(); }).child("×"));
+  }
+
   columns(t, width) {
     const head = (text, w) => div().when(w !== undefined, (e) => e.w(w).flex_none()).truncate().child(text);
     const titles = { date: "Date", author: "Author", hash: "Commit" };
@@ -806,18 +1111,20 @@ export class Graph {
           }
           return Array.from({ length: range.end - range.start }, (_x, k) => range.start + k).map((i) => i < this.commits.length
             ? this.row(i, t, colors, mono, width)
-            : div().id("graph-more").h(this.rowH()).flex_none().px(14).flex().items_center().text_color(t.accent).hover((s) => s.bg(t.hover))
-              .child(this.loading ? "Loading more commits…" : `Load ${PAGE} more commits`));
+            : div().id("graph-more").h(this.rowH()).flex_none().px(14).flex().items_center().text_color(t.accent)
+                .when(this.cursor === "more", (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+                .child(this.loading ? "Loading more commits…" : `Load ${PAGE} more commits`));
         })
         // Rows of a virtual list can't hold their own handlers: the list reports the row's key.
         .on_item_click((key, cx) => this.clicked(key, cx))
         .on_item_secondary_click((key, e, cx) => this.contextMenu(key, e, cx))
+        .track_scroll(this.scroll)
         .size_full())
       .child(Scrollbar.vertical(this.listId).viewport_from_layout().absolute().inset_0());
   }
 
   detailsPane(t, mono) {
-    const commit = this.commits[this.index.get(this.selected)], d = this.details;
+    const commit = this.cursorCommit(), d = commit && this.detailsHash === commit.hash ? this.details : null;
     if (!commit) return div();
     // The strip's top edge: drag to set its height, double-click for the automatic one.
     const grip = div().id("graph-details-grip").h(6).w_full().flex_none().border_t(1).border_color(t.border).cursor_row_resize()
@@ -825,7 +1132,7 @@ export class Graph {
       .hover((s) => s.bg(t.accent));
     const top = h_flex().h(32).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).text_size(11.5);
     const close = div().id("graph-details-close").px(6).py(1).rounded(4).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => { this.selected = null; this.details = null; this.diff = null; cx.notify(); }).child("×");
+      .on_click((_e, cx) => { this.closeDetails(); cx.notify(); }).child("×");
     if (this.diff) {
       const rows = this.diff.rows;
       return v_flex().flex_none().h(this.detailHeight())
@@ -903,7 +1210,18 @@ export class Graph {
   }
 
   render(cx) {
-    if (this.key() !== this.context) this.refresh(cx);
+    if (!checking() && this.key() !== this.context) this.refresh(cx);
+    const focusReq = shared("git-graph.focus"), focusSeq = Number(focusReq?.seq ?? 0);
+    if (!this.folder && !checking() && focusSeq > this.lastFocusRequest && Date.now() - focusSeq < FOCUS_WINDOW_MS) {
+      this.lastFocusRequest = focusSeq;
+      this.focusPending = true;
+      const pane = focusReq?.pane;
+      this.returnPane = typeof pane === "string" ? pane : (focused()?.pane ?? null);
+    }
+    if (this.focusPending && !checking()) {
+      this.focusPending = false;
+      cx.timer.after(0, (cx) => { this.selfFocused = true; this.handle.focus(); cx.notify(); });
+    }
     const changed = shared("git-graph.changed");
     const savedCols = shared("git-graph.columns"), seen = JSON.stringify(savedCols ?? null);
     if (!this.drag && seen !== this.seenCols) { this.seenCols = seen; this.cols = withDefaults(savedCols); }
@@ -912,35 +1230,34 @@ export class Graph {
     const fetched = shared("git-graph.fetched");
     if (fetched?.at !== this.seenFetched) { this.seenFetched = fetched?.at; if (fetched?.root) this.fetchErrors.delete(fetched.root); }
     // After an action (here, or from a Manygit row's menu) the graph or the list reads again.
-    if (changed !== this.seenChange) { this.seenChange = changed; if (this.root || this.state === "workspace") this.refresh(cx); }
+    if (!checking() && changed !== this.seenChange) { this.seenChange = changed; if (this.root || this.state === "workspace") this.refresh(cx); }
     // New settings: a depth searches again, tags read every row again.
     const setting = `${depthSetting()} ${tagsShown()}`;
-    if (setting !== this.seenSetting) { const first = this.seenSetting === undefined; this.seenSetting = setting; if (!first && !this.opened) this.refresh(cx); }
+    if (setting !== this.seenSetting) { const first = this.seenSetting === undefined; this.seenSetting = setting; if (!first && !this.opened && !checking()) this.refresh(cx); }
     const t = theme(), mono = settings().font_family ?? "JetBrains Mono", ready = this.state === "ready";
-    return v_flex().id("git-graph").size_full().min_h(0).rounded(paneFrame(layout())?.radius ?? 0).overflow_hidden().bg(t.background).border_1().border_color(t.border)
+    return v_flex().id("git-graph").key_context(KEY_CONTEXT)
+      .on_action(LEAVE_ACTION, (_e, cx) => { this.leave(); cx.notify(); })
+      .size_full().min_h(0).rounded(paneFrame(layout())?.radius ?? 0).overflow_hidden().bg(t.background).border_1().border_color(t.border)
+      .focus((s) => s.border_color(t.accent))
       .text_color(t.foreground).text_size(12.5).track_focus(this.handle)
+      .on_mouse_down("left", (_e, cx) => { this.focusFromClick(); cx.notify(); })
       .on_mouse_move((e, cx) => this.moveDrag(e, cx))
       .on_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .on_hover((hovered, cx) => { if (!hovered) this.endDrag(cx); })
-      .on_key_down((e, cx) => {
-        if (e.key !== "escape" || !(this.selected || this.opened)) return;
-        // Esc closes the dropdown, a diff, then the details, then goes back to the Manygit list.
-        if (this.picking) this.picking = false; else if (this.diff) this.diff = null; else if (this.selected) { this.selected = null; this.details = null; } else this.back(cx);
-        cx.stop_propagation(); cx.notify();
-      })
+      .on_key_down((e, cx) => this.onKey(e, cx))
       .on_size_change((size, cx) => {
         const width = size.width / this.unit(), wide = width >= 600, graphMax = Math.max(60, Math.round(width * 0.4));
         this.width = width;
         // The details strip fills what the history leaves, so it needs the pane's height too.
-        const height = size.height / this.unit(), resized = height !== this.height && Boolean(this.selected);
+        const height = size.height / this.unit(), resized = height !== this.height && Boolean(this.detailsOpen);
         this.height = height;
         if (wide !== this.wide || graphMax !== this.graphMax || resized) { this.wide = wide; this.graphMax = graphMax; cx.notify(); }
       })
       .child(this.header(t))
       .when(this.state === "workspace", (e) => e.child(this.workspaceList(t)))
       .when(Boolean(this.picking && this.workspace && this.opened), (e) => e.child(this.picker(t)))
-      .when(ready, (e) => e.child(this.toolbar(t)).child(this.columns(t, this.graphWidth())).child(this.list(t, mono))
-        .when(Boolean(this.selected), (el) => el.child(this.detailsPane(t, mono))))
+      .when(ready, (e) => e.child(this.toolbar(t)).when(this.findOpen, (el) => el.child(this.findBar(t))).child(this.columns(t, this.graphWidth())).child(this.list(t, mono))
+        .when(Boolean(this.detailsOpen && this.cursorCommit()), (el) => el.child(this.detailsPane(t, mono))))
       .when(!ready && this.state !== "workspace", (e) => e.child(this.empty(t)));
   }
 }

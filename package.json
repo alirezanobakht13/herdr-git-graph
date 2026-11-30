@@ -2,5 +2,5 @@
   "name": "herdr-git-graph",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node tests/graph.test.mjs" }
+  "scripts": { "test": "node tests/nav.test.mjs && node tests/graph.test.mjs", "test:nav": "node tests/nav.test.mjs" }
 }
